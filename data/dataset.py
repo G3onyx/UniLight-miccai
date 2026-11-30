@@ -1,11 +1,14 @@
-import os
 import glob
+import os
+
+import nibabel as nib
 import numpy as np
 import torch
-from torch.utils.data import Dataset
-import nibabel as nib
 from sklearn.model_selection import KFold
+from torch.utils.data import Dataset
 from tqdm import tqdm
+
+from data.augmentations import get_augmentation
 from utils.loss_metrics import BoundaryLoss
 
 
@@ -76,7 +79,8 @@ def find_nii_adaptive(case_dir, mode):
             if f.endswith(('.nii', '.nii.gz')):
                 all_files.append(os.path.join(root, f))
 
-    if not all_files: return None
+    if not all_files:
+        return None
 
     patterns = {
         'flair': ['-t2f', 'flair'],
@@ -90,19 +94,66 @@ def find_nii_adaptive(case_dir, mode):
     for f_path in all_files:
         f_name = os.path.basename(f_path).lower()
         # Exclusion logic to prevent mismatching T1/T1c and T2/Flair
-        if mode == 't1' and any(x in f_name for x in ['t1c', 't1ce', 't1gd']): continue
-        if mode == 't2' and any(x in f_name for x in ['flair', 't2f']): continue
+        if mode == 't1' and any(x in f_name for x in ['t1c', 't1ce', 't1gd']):
+            continue
+        if mode == 't2' and any(x in f_name for x in ['flair', 't2f']):
+            continue
 
         if any(k in f_name for k in patterns[mode]):
             candidates.append(f_path)
 
-    if not candidates: return None
+    if not candidates:
+        return None
 
     # Priority matching for specific naming conventions
     primary = {'flair': '-t2f', 't1': '-t1n', 't1ce': '-t1c', 't2': '-t2w', 'seg': '-seg'}
     for c in candidates:
-        if primary[mode] in os.path.basename(c).lower(): return c
+        if primary[mode] in os.path.basename(c).lower():
+            return c
     return candidates[0]
+
+
+def discover_brats_africa_cases(data_dir, cohort="glioma"):
+    """Discover BraTS-Africa patient folders and filter by subfolder ('glioma', 'other', 'all')."""
+    cohort = cohort.lower()
+    if cohort not in {"glioma", "other", "all"}:
+        raise ValueError(f"Invalid BraTS-Africa cohort '{cohort}'. Expected 'glioma', 'other', or 'all'.")
+
+    case_map = {}
+    glioma_ids, other_ids = set(), set()
+
+    base_parent = os.path.dirname(os.path.abspath(data_dir.rstrip('/')))
+    for root, _, files in os.walk(data_dir):
+        if any(f.endswith(('.nii', '.nii.gz')) and 'seg' in f.lower() for f in files):
+            case_name = os.path.basename(root.rstrip('/'))
+            case_map[case_name] = root
+            rel_path = os.path.relpath(os.path.abspath(root), base_parent).lower()
+            if "other" in rel_path or "neoplasm" in rel_path:
+                other_ids.add(case_name)
+            elif "glioma" in rel_path:
+                glioma_ids.add(case_name)
+
+    if not case_map:
+        raise FileNotFoundError(f"No BraTS-Africa segmentation volumes found under {data_dir}")
+
+    if cohort == "all":
+        selected_ids = sorted(case_map.keys())
+    elif cohort == "glioma":
+        selected_ids = sorted(k for k in case_map if k in glioma_ids)
+    else:
+        selected_ids = sorted(k for k in case_map if k in other_ids)
+
+    if not selected_ids:
+        raise FileNotFoundError(
+            f"No cases matched cohort='{cohort}' in {data_dir} "
+            f"(Total={len(case_map)}, Glioma={len(glioma_ids)}, Other={len(other_ids)})"
+        )
+
+    print(
+        f"BraTS-Africa Cases ({cohort}): {len(selected_ids)} "
+        f"[Total={len(case_map)}, Glioma={len(glioma_ids)}, Other={len(other_ids)}]"
+    )
+    return [case_map[k] for k in selected_ids]
 
 
 def precompute_sdfs_unified(data_dir, case_list, out_dir, mode, roi_size=(128, 128, 128)):
@@ -131,7 +182,7 @@ def precompute_sdfs_unified(data_dir, case_list, out_dir, mode, roi_size=(128, 1
                 with np.load(out_path) as d:
                     _ = d['sdfs']
                 continue
-            except:
+            except Exception:
                 os.remove(out_path)  # Redo corrupted files
 
         if not seg_path or not os.path.exists(seg_path):
@@ -177,20 +228,21 @@ def precompute_sdfs_unified(data_dir, case_list, out_dir, mode, roi_size=(128, 1
         np.savez_compressed(out_path, sdfs=sdfs)
 
 
-
-# BraTS 2023 Dataset
-class BraTS2023Dataset(Dataset):
-    def __init__(self, case_dirs, sdf_dir=None, roi_size=(128, 128, 128), augment=False, return_case_name=False):
-        self.case_dirs = case_dirs
+class _BaseSegmentationDataset(Dataset):
+    def __init__(self, sdf_dir=None, roi_size=(128, 128, 128), augment=False, return_case_name=False, transform=None):
         self.sdf_dir = sdf_dir
         self.roi_size = roi_size
         self.augment = augment
         self.return_case_name = return_case_name
+        if transform is not None:
+            self.transform = transform
+        elif augment:
+            self.transform = get_augmentation("baseline")
+        else:
+            self.transform = None
 
-    def __len__(self):
-        return len(self.case_dirs)
-
-    def _zscore_nonzero(self, img):
+    @staticmethod
+    def _zscore_nonzero(img):
         mask = img != 0
         if mask.any():
             v = img[mask]
@@ -207,31 +259,60 @@ class BraTS2023Dataset(Dataset):
         sd, sh, sw = (d - td) // 2, (h - th) // 2, (w - tw) // 2
         return data[:, sd:sd + td, sh:sh + th, sw:sw + tw]
 
-    def _augment_3d(self, image, seg, sdf=None):
-        if np.random.rand() < 0.5:
-            image, seg = image[:, ::-1, :, :], seg[:, ::-1, :, :]
-            if sdf is not None: sdf = sdf[:, ::-1, :, :]
-        if np.random.rand() < 0.5:
-            image, seg = image[:, :, ::-1, :], seg[:, :, ::-1, :]
-            if sdf is not None: sdf = sdf[:, :, ::-1, :]
-        k = np.random.randint(0, 4)
-        if k > 0:
-            image = np.rot90(image, k=k, axes=(2, 3))
-            seg = np.rot90(seg, k=k, axes=(2, 3))
-            if sdf is not None: sdf = np.rot90(sdf, k=k, axes=(2, 3))
-        # Add intensity noise
-        image += np.random.normal(0, 0.05, size=image.shape).astype(np.float32)
-        return np.ascontiguousarray(image), np.ascontiguousarray(seg), sdf
+    def _load_sdf(self, case_name, seg_3ch):
+        sdf = np.zeros_like(seg_3ch)
+        if self.sdf_dir:
+            sdf_path = os.path.join(self.sdf_dir, f"{case_name}.npz")
+            if os.path.exists(sdf_path):
+                try:
+                    sdf = np.load(sdf_path)['sdfs'].astype(np.float32)
+                except Exception:
+                    pass
+        return sdf
 
-    def __getitem__(self, idx):
-        case_dir = self.case_dirs[idx]
+    def _finalize_sample(self, image, seg_3ch, sdf, case_name):
+        if self.transform is not None:
+            image, seg_3ch, sdf = self.transform(image, seg_3ch, sdf)
+
+        ret = [torch.FloatTensor(image.copy()), torch.FloatTensor(seg_3ch.copy()), torch.FloatTensor(sdf.copy())]
+        if self.return_case_name:
+            ret.append(case_name)
+        return tuple(ret)
+
+
+# BraTS 2023 Dataset
+class BraTS2023Dataset(_BaseSegmentationDataset):
+    def __init__(self, case_dirs, sdf_dir=None, roi_size=(128, 128, 128), augment=False, return_case_name=False,
+                 transform=None):
+        super().__init__(
+            sdf_dir=sdf_dir,
+            roi_size=roi_size,
+            augment=augment,
+            return_case_name=return_case_name,
+            transform=transform
+        )
+        self.case_dirs = case_dirs
+
+    def __len__(self):
+        return len(self.case_dirs)
+
+    @staticmethod
+    def _map_labels(seg):
+        wt = ((seg == 1) | (seg == 2) | (seg == 3)).astype(np.float32)
+        tc = ((seg == 1) | (seg == 3)).astype(np.float32)
+        et = (seg == 3).astype(np.float32)
+        return wt, tc, et
+
+    def __getitem__(self, index):
+        case_dir = self.case_dirs[index]
         case_name = os.path.basename(case_dir.rstrip('/'))
 
         # Load 4 modalities (FLAIR, T1, T1CE, T2)
         modalities = []
         for mod in ['flair', 't1', 't1ce', 't2']:
             f = find_nii_adaptive(case_dir, mod)
-            if not f: raise FileNotFoundError(f"Missing {mod} in {case_dir}")
+            if not f:
+                raise FileNotFoundError(f"Missing {mod} in {case_dir}")
             img = nib.load(f).get_fdata().astype(np.float32)
             modalities.append(self._zscore_nonzero(img))
 
@@ -241,83 +322,77 @@ class BraTS2023Dataset(Dataset):
 
         # Process Segmentation
         seg_file = find_nii_adaptive(case_dir, 'seg')
+        if not seg_file:
+            raise FileNotFoundError(f"Missing seg in {case_dir}")
         seg = nib.load(seg_file).get_fdata().astype(np.int16)
-        wt = ((seg == 1) | (seg == 2) | (seg == 3)).astype(np.float32)
-        tc = ((seg == 1) | (seg == 3)).astype(np.float32)
-        et = (seg == 3).astype(np.float32)
+        wt, tc, et = self._map_labels(seg)
 
         # (3, H, W, D) -> (3, D, H, W)
         seg_3ch = np.stack([wt, tc, et], axis=0)
         seg_3ch = np.transpose(seg_3ch, (0, 3, 1, 2))
 
         image, seg_3ch = self._pad_crop(image), self._pad_crop(seg_3ch)
+        sdf = self._load_sdf(case_name, seg_3ch)
+        return self._finalize_sample(image, seg_3ch, sdf, case_name)
 
-        # Load SDF if available
-        sdf = np.zeros_like(seg_3ch)
-        if self.sdf_dir:
-            sdf_path = os.path.join(self.sdf_dir, f"{case_name}.npz")
-            if os.path.exists(sdf_path):
-                try:
-                    sdf = np.load(sdf_path)['sdfs'].astype(np.float32)
-                except:
-                    pass
 
-        if self.augment:
-            image, seg_3ch, sdf = self._augment_3d(image, seg_3ch, sdf)
+# BraTS-Africa Dataset
+class BraTSAfricaDataset(BraTS2023Dataset):
+    def __init__(self, data_dir_or_cases, cohort="glioma", sdf_dir=None, roi_size=(128, 128, 128), augment=False,
+                 return_case_name=False, transform=None):
+        if isinstance(data_dir_or_cases, (str, os.PathLike)):
+            case_dirs = discover_brats_africa_cases(data_dir_or_cases, cohort=cohort)
+        else:
+            case_dirs = list(data_dir_or_cases)
 
-        ret = [torch.FloatTensor(image.copy()), torch.FloatTensor(seg_3ch.copy()), torch.FloatTensor(sdf.copy())]
-        if self.return_case_name: ret.append(case_name)
-        return tuple(ret)
+        super().__init__(
+            case_dirs=case_dirs,
+            sdf_dir=sdf_dir,
+            roi_size=roi_size,
+            augment=augment,
+            return_case_name=return_case_name,
+            transform=transform
+        )
+        self.cohort = cohort
+
+    @staticmethod
+    def _map_labels(seg):
+        # Supports BraTS2023 (ET=3) as well as legacy BraTS (ET=4) if present
+        et_mask = (seg == 3) | (seg == 4)
+        wt = ((seg == 1) | (seg == 2) | et_mask).astype(np.float32)
+        tc = ((seg == 1) | et_mask).astype(np.float32)
+        et = et_mask.astype(np.float32)
+        return wt, tc, et
 
 
 # MSD Dataset
-class MSDBTSDataset(Dataset):
+class MSDBTSDataset(_BaseSegmentationDataset):
     def __init__(self, data_dir, case_names, sdf_dir=None, roi_size=(128, 128, 128), augment=False,
-                 return_case_name=False):
+                 return_case_name=False, transform=None):
+        super().__init__(
+            sdf_dir=sdf_dir,
+            roi_size=roi_size,
+            augment=augment,
+            return_case_name=return_case_name,
+            transform=transform
+        )
         self.data_dir = data_dir
         self.case_names = case_names
-        self.sdf_dir = sdf_dir
-        self.roi_size = roi_size
-        self.augment = augment
-        self.return_case_name = return_case_name
 
     def __len__(self):
         return len(self.case_names)
 
-    def _zscore_nonzero(self, img):
-        mask = img != 0
-        if mask.any():
-            v = img[mask]
-            img[mask] = (v - v.mean()) / (v.std() + 1e-8)
-        return img.astype(np.float32)
+    @staticmethod
+    def _map_labels(seg):
+        wt = ((seg == 1) | (seg == 2) | (seg == 3)).astype(np.float32)
+        tc = ((seg == 2) | (seg == 3)).astype(np.float32)
+        et = (seg == 3).astype(np.float32)
+        seg_3ch = np.stack([wt, tc, et], axis=0)  # (3, H, W, D)
+        seg_3ch = np.transpose(seg_3ch, (0, 3, 1, 2))  # (3, D, H, W)
+        return seg_3ch
 
-    def _pad_crop(self, data):
-        c, d, h, w = data.shape
-        td, th, tw = self.roi_size
-        pd, ph, pw = max(0, td - d), max(0, th - h), max(0, tw - w)
-        if pd or ph or pw:
-            data = np.pad(data, ((0, 0), (pd // 2, pd - pd // 2), (ph // 2, ph - ph // 2), (pw // 2, pw - pw // 2)))
-        _, d, h, w = data.shape
-        sd, sh, sw = (d - td) // 2, (h - th) // 2, (w - tw) // 2
-        return data[:, sd:sd + td, sh:sh + th, sw:sw + tw]
-
-    def _augment_3d(self, image, seg, sdf=None):
-        if np.random.rand() < 0.5:
-            image, seg = image[:, ::-1, :, :], seg[:, ::-1, :, :]
-            if sdf is not None: sdf = sdf[:, ::-1, :, :]
-        if np.random.rand() < 0.5:
-            image, seg = image[:, :, ::-1, :], seg[:, :, ::-1, :]
-            if sdf is not None: sdf = sdf[:, :, ::-1, :]
-        k = np.random.randint(0, 4)
-        if k > 0:
-            image = np.rot90(image, k=k, axes=(2, 3))
-            seg = np.rot90(seg, k=k, axes=(2, 3))
-            if sdf is not None: sdf = np.rot90(sdf, k=k, axes=(2, 3))
-        image += np.random.normal(0, 0.05, size=image.shape).astype(np.float32)
-        return np.ascontiguousarray(image), np.ascontiguousarray(seg), sdf
-
-    def __getitem__(self, idx):
-        name = self.case_names[idx]
+    def __getitem__(self, index):
+        name = self.case_names[index]
         img_path = os.path.join(self.data_dir, "imagesTr", name)
 
         try:
@@ -336,37 +411,35 @@ class MSDBTSDataset(Dataset):
 
         # Process Segmentation
         seg_path = os.path.join(self.data_dir, "labelsTr", name)
-        if not os.path.exists(seg_path): seg_path = os.path.join(self.data_dir, "labels", name)
+        if not os.path.exists(seg_path):
+            seg_path = os.path.join(self.data_dir, "labels", name)
         seg = nib.load(seg_path).get_fdata().astype(np.int16)
 
-        wt = ((seg == 1) | (seg == 2) | (seg == 3)).astype(np.float32)
-        tc = ((seg == 2) | (seg == 3)).astype(np.float32)
-        et = (seg == 3).astype(np.float32)
-        seg_3ch = np.stack([wt, tc, et], axis=0)  # (3, H, W, D)
-        seg_3ch = np.transpose(seg_3ch, (0, 3, 1, 2))  # (3, D, H, W)
-
+        seg_3ch = self._map_labels(seg)
         image, seg_3ch = self._pad_crop(image), self._pad_crop(seg_3ch)
 
         case_name = name.replace('.nii.gz', '').replace('.nii', '')
-        sdf = np.zeros_like(seg_3ch)
-        if self.sdf_dir:
-            sdf_path = os.path.join(self.sdf_dir, f"{case_name}.npz")
-            if os.path.exists(sdf_path):
-                try:
-                    sdf = np.load(sdf_path)['sdfs'].astype(np.float32)
-                except:
-                    pass
-
-        if self.augment:
-            image, seg_3ch, sdf = self._augment_3d(image, seg_3ch, sdf)
-
-        ret = [torch.FloatTensor(image.copy()), torch.FloatTensor(seg_3ch.copy()), torch.FloatTensor(sdf.copy())]
-        if self.return_case_name: ret.append(case_name)
-        return tuple(ret)
+        sdf = self._load_sdf(case_name, seg_3ch)
+        return self._finalize_sample(image, seg_3ch, sdf, case_name)
 
 
 # Auto-selection of Dataset
-def get_datasets(data_dir, fold, num_folds=5, seed=42, sdf_dir=None, roi_size=(128, 128, 128)):
+def get_datasets(data_dir, fold, num_folds=5, seed=42, sdf_dir=None, roi_size=(128, 128, 128),
+                 dataset_type=None, cohort="glioma", train_transform=None):
+    # Explicit BraTS-Africa evaluation/dataset path
+    if dataset_type == "brats_africa":
+        eval_ds = BraTSAfricaDataset(
+            data_dir,
+            cohort=cohort,
+            sdf_dir=sdf_dir,
+            roi_size=roi_size,
+            augment=False,
+            return_case_name=True,
+        )
+        if sdf_dir:
+            precompute_sdfs_unified(data_dir, eval_ds.case_dirs, sdf_dir, "BraTS", roi_size)
+        return None, eval_ds
+
     # 1. Get split and detect mode
     root, train_list, val_list, mode = get_5fold_split(data_dir, fold, num_folds, seed)
 
@@ -377,14 +450,23 @@ def get_datasets(data_dir, fold, num_folds=5, seed=42, sdf_dir=None, roi_size=(1
 
     # 3. Instantiate specific Dataset class
     if mode == "MSD":
-        train_ds = MSDBTSDataset(root, train_list, sdf_dir=sdf_dir, roi_size=roi_size, augment=True,
-                                 return_case_name=True)
-        val_ds = MSDBTSDataset(root, val_list, sdf_dir=sdf_dir, roi_size=roi_size, augment=False, return_case_name=True)
-
+        train_ds = MSDBTSDataset(
+            root, train_list, sdf_dir=sdf_dir, roi_size=roi_size,
+            augment=True, return_case_name=True, transform=train_transform
+        )
+        val_ds = MSDBTSDataset(
+            root, val_list, sdf_dir=sdf_dir, roi_size=roi_size,
+            augment=False, return_case_name=True
+        )
     elif mode == "BraTS":
-        train_ds = BraTS2023Dataset(train_list, sdf_dir=sdf_dir, roi_size=roi_size, augment=True, return_case_name=True)
-        val_ds = BraTS2023Dataset(val_list, sdf_dir=sdf_dir, roi_size=roi_size, augment=False, return_case_name=True)
-
+        train_ds = BraTS2023Dataset(
+            train_list, sdf_dir=sdf_dir, roi_size=roi_size,
+            augment=True, return_case_name=True, transform=train_transform
+        )
+        val_ds = BraTS2023Dataset(
+            val_list, sdf_dir=sdf_dir, roi_size=roi_size,
+            augment=False, return_case_name=True
+        )
     else:
         raise ValueError(f"Unknown mode: {mode}")
 

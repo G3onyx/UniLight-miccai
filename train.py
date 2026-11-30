@@ -4,17 +4,17 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 
 from config import get_paths, set_seed, get_rng_state, set_rng_state, save_checkpoint
 from data.dataset import get_datasets
+from eval import evaluate_model, benchmark_model, print_table
 from models.student import LATUPStudent
 from models.teacher import get_teacher_model, load_teacher_weights
 from utils.loss_metrics import (
     WeightedDiceBCELoss, DWKDLoss, BoundaryLoss,
-    calculate_dice, calculate_hd95_per_channel
+    calculate_dice
 )
 
 # ============================================================
@@ -49,7 +49,6 @@ RCE_T = 0.9
 USE_BOUNDARY = True
 BOUNDARY_WEIGHT = 0.1
 
-
 # Get paths dynamically
 paths = get_paths(DATASET_TYPE, CURRENT_FOLD, args.data_dir, args.teacher_weights)
 DATA_DIR = paths["data_dir"]
@@ -61,139 +60,16 @@ os.makedirs(SDF_DIR, exist_ok=True)
 
 BEST_PATH = os.path.join(SAVE_DIR, "best_student.pt")
 LAST_PATH = os.path.join(SAVE_DIR, "last_student.pth")
-RESUME_LAST_PATH = LAST_PATH
-RESUME_BEST_PATH = None
 IS_KAGGLE = paths["is_kaggle"]
 
 print(f"Environment: {'Kaggle' if IS_KAGGLE else 'Local'}")
 print(f"Dataset: {DATASET_TYPE} | Fold: {CURRENT_FOLD} | Data Dir: {DATA_DIR} | Teacher Weights: {TEACHER_WEIGHTS}")
-
 
 # ============================================================
 # 2. Randomness and Environment Initialization
 # ============================================================
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 set_seed(SEED)
-
-
-# ============================================================
-# 3. Efficiency Benchmarking Functions
-# ============================================================
-def benchmark_model(model, model_name, input_size=(1, 4, 128, 128, 128), device='cuda'):
-    try:
-        from thop import profile
-    except ImportError:
-        profile = None
-
-    device = torch.device(device)
-    model.to(device)
-    model.eval()
-
-    # Create dummy input
-    dummy_input = torch.randn(input_size).to(device)
-
-    # --- 1. Params & MACs ---
-    params_m, macs_g, tflops = 0, 0, 0
-    if profile is not None:
-        try:
-            # Wrapper to handle models that return tuples
-            class Wrapper(nn.Module):
-                def __init__(self, m): super().__init__(); self.m = m
-
-                def forward(self, x):
-                    out = self.m(x)
-                    return out[0] if isinstance(out, (list, tuple)) else out
-
-            macs, params = profile(Wrapper(model), inputs=(dummy_input,), verbose=False)
-            params_m = params / 1e6
-            macs_g = macs / 1e9
-            # TFLOPS = 2 * MACs / 10^12 (Assuming multiply-accumulate is 2 operations)
-            tflops = (2 * macs) / 1e12
-        except Exception as e:
-            print(f"thop calculation failed: {e}")
-
-    # --- 2. Latency ---
-    # Warm-up
-    for _ in range(10):
-        with torch.no_grad(): _ = model(dummy_input)
-
-    if device.type == 'cuda':
-        torch.cuda.synchronize()
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-
-        start_event.record()
-        for _ in range(100):  # Average over 100 runs
-            with torch.no_grad():
-                _ = model(dummy_input)
-        end_event.record()
-        torch.cuda.synchronize()
-        latency_ms = start_event.elapsed_time(end_event) / 100
-    else:
-        # CPU Fallback timing
-        t0 = time.time()
-        for _ in range(50):
-            with torch.no_grad(): _ = model(dummy_input)
-        latency_ms = (time.time() - t0) * 1000 / 50
-
-    # --- 3. Inference Memory ---
-    im_mb = 0
-    if device.type == 'cuda':
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        with torch.no_grad():
-            _ = model(dummy_input)
-        im_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
-
-    # --- 4. Training Memory (Simulating backward pass) ---
-    tm_mb = 0
-    if device.type == 'cuda':
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        model.train()  # Switch back to training mode
-
-        # Check if the model has trainable parameters
-        if any(p.requires_grad for p in model.parameters()):
-            opt = torch.optim.Adam(model.parameters())
-            opt.zero_grad()
-            out = model(dummy_input)
-            loss = (out[0].mean() if isinstance(out, (list, tuple)) else out.mean())
-            loss.backward()
-            tm_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
-        else:
-            tm_mb = 0  # Frozen models have no training overhead
-
-    model.eval()
-
-    return {
-        "Model": model_name,
-        "Params (M)": f"{params_m:.2f}",
-        "MACs (G)": f"{macs_g:.2f}",
-        "TFLOPS": f"{tflops:.4f}",
-        "Latency (ms)": f"{latency_ms:.2f}",
-        "Inference Mem (MB)": f"{im_mb:.0f}",
-        "Training Mem (MB)": f"{tm_mb:.0f}"
-    }
-
-
-def print_table(results):
-    """Prints a clean ASCII table for benchmark comparison"""
-    if not results: return
-    headers = list(results[0].keys())
-    # Calculate column widths
-    widths = [max(len(h), max(len(str(r[h])) for r in results)) + 2 for h in headers]
-
-    border = "+" + "+".join(["-" * w for w in widths]) + "+"
-
-    print("\n" + border)
-    header_row = "|" + "|".join([f" {h:<{w - 2}} " for h, w in zip(headers, widths)]) + "|"
-    print(header_row)
-    print(border)
-
-    for res in results:
-        row = "|" + "|".join([f" {str(res[h]):<{w - 2}} " for h, w in zip(headers, widths)]) + "|"
-        print(row)
-    print(border + "\n")
 
 
 # ============================================================
@@ -214,20 +90,6 @@ def main():
     val_loader = torch.utils.data.DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
 
     # --- Model Initialization ---
-    """teacher_model = UNet(
-        spatial_dims=3, in_channels=4, out_channels=3,
-        channels=(32, 64, 128, 256, 512), strides=(2, 2, 2, 2), num_res_units=2
-    ).to(device)
-
-    try:
-        teacher_ckpt = torch.load(TEACHER_WEIGHTS, map_location='cpu', weights_only=False)
-        sd = teacher_ckpt['model_state_dict'] if 'model_state_dict' in teacher_ckpt else teacher_ckpt
-        teacher_model.load_state_dict(sd, strict=False)
-        print("Teacher model loaded successfully")
-    except Exception as e:
-        print(f"Teacher model failed to load: {e}")
-
-    teacher_model.eval()"""
     teacher_model = get_teacher_model(device)
     teacher_model = load_teacher_weights(teacher_model, TEACHER_WEIGHTS, device)
 
@@ -243,9 +105,8 @@ def main():
     start_epoch = 1
     best_dice = 0.0
 
-    # 1. Resume from Last Checkpoint
-    if RESUME_LAST_PATH and os.path.exists(RESUME_LAST_PATH):
-        ckpt = torch.load(RESUME_LAST_PATH, map_location=device, weights_only=False)
+    if os.path.exists(LAST_PATH):
+        ckpt = torch.load(LAST_PATH, map_location=device, weights_only=False)
         student_model.load_state_dict(ckpt['model_state_dict'])
         optimizer.load_state_dict(ckpt['optimizer_state_dict'])
         start_epoch = ckpt['epoch'] + 1
@@ -253,19 +114,6 @@ def main():
         if not set_rng_state(ckpt.get('rng_state')):
             set_seed(SEED + ckpt['epoch'])
             print("Warning: legacy checkpoint has no RNG state, using a deterministic new RNG sequence.")
-
-    # 2. Check Best Checkpoint
-    if RESUME_BEST_PATH and os.path.exists(RESUME_BEST_PATH):
-        ckpt_best = torch.load(RESUME_BEST_PATH, map_location='cpu', weights_only=False)
-        actual_best = ckpt_best.get('best_dice', 0.0)
-        if actual_best > best_dice:
-            best_dice = actual_best
-            print(f"Calibrated Best Dice to: {best_dice:.4f}")
-
-            # If Last was not loaded, start fine-tuning from Best
-            if not (RESUME_LAST_PATH and os.path.exists(RESUME_LAST_PATH)):
-                print("No Last weight found, starting from Best weight...")
-                student_model.load_state_dict(ckpt_best['model_state_dict'])
 
     print(f"Starting training: Epoch {start_epoch} - {TOTAL_EPOCHS}, Best Dice: {best_dice:.4f}")
 
@@ -357,36 +205,16 @@ def main():
 
         # --- Validation ---
         if epoch % VAL_INTERVAL == 0 or epoch == 1:
-            student_model.eval()
-            val_dices, val_hd95s = [], []
-            with torch.no_grad():
-                for batch in val_loader:
-                    images, labels, _, _ = batch
-                    images, labels = images.to(device, non_blocking=True), labels.to(device, non_blocking=True)
-
-                    outputs = student_model(images)
-
-                    # Extract main branch for validation if using Deep Supervision
-                    if isinstance(outputs, (list, tuple)):
-                        outputs = outputs[0]
-
-                    probs = torch.sigmoid(outputs)
-                    preds = (probs > 0.5).float()
-
-                    val_dices.append(calculate_dice(preds, labels))
-                    val_hd95s.append(calculate_hd95_per_channel(preds, labels))
-
-            # Metric Calculations
-            val_dices_array = np.array(val_dices) if len(val_dices) > 0 else np.zeros((1, 3))
-            mean_val_dice = float(np.mean(val_dices_array))
-
-            val_hd95_array = np.array(val_hd95s) if len(val_hd95s) > 0 else np.full((1, 3), np.inf)
-            mean_val_hd95 = float(np.nanmean(val_hd95_array))
+            metrics, _ = evaluate_model(student_model, val_loader, device, roi_size=ROI_SIZE, compute_hd95=True)
+            mean_val_dice = metrics["avg_dice"]
+            mean_val_hd95 = metrics["avg_hd95"]
 
             print(f'Epoch {epoch}:')
             print(f'  Train Loss={epoch_loss:.4f}, Dice={mean_train_dice:.4f}')
             print(
-                f'  Val Dice={mean_val_dice:.4f} (WT={val_dices_array[:, 0].mean():.4f}, TC={val_dices_array[:, 1].mean():.4f}, ET={val_dices_array[:, 2].mean():.4f})')
+                f'  Val Dice={mean_val_dice:.4f} '
+                f'(WT={metrics["wt_dice"]:.4f}, TC={metrics["tc_dice"]:.4f}, ET={metrics["et_dice"]:.4f})'
+            )
             print(f'  Val HD95={mean_val_hd95:.2f}')
 
             # Save Best Model
@@ -440,7 +268,8 @@ def main():
 
         # Benchmark Student
         # Note: DS is disabled here to measure actual inference latency in production
-        student_model_eval = LATUPStudent(in_channels=4, out_channels=3, base_filters=16, deep_supervision=False).to(device)
+        student_model_eval = LATUPStudent(in_channels=4, out_channels=3, base_filters=16, deep_supervision=False).to(
+            device)
         student_model_eval.load_state_dict(student_model.state_dict(), strict=False)
         res_s = benchmark_model(student_model_eval, "Student (LATUP)", dummy_shape, device)
 

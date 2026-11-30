@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 
-def get_paths(dataset_type, fold=4, user_data_dir=None, user_teacher_weights=None):
+def get_paths(dataset_type, fold=4, user_data_dir=None, user_teacher_weights=None, user_student_weights=None):
     # Data directories
     if user_data_dir:
         data_dir = user_data_dir
@@ -14,25 +14,26 @@ def get_paths(dataset_type, fold=4, user_data_dir=None, user_teacher_weights=Non
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if dataset_type == "brats2023":
             data_dir = os.path.join(base_dir, "data", "brats2023", "Training")
+        elif dataset_type == "brats_africa":
+            data_dir = os.path.join(base_dir, "data", "brats_africa")
         else:
             data_dir = os.path.join(base_dir, "data", "msd", "Task01_BrainTumour")
 
-    # Output directories
-    teacher_save_dir = f"./teacher_results_{dataset_type}_fold_{fold}"
-    student_save_dir = f"./kd_results_{dataset_type}_fold_{fold}"
+    # Cross-dataset evaluation (e.g. BraTS-Africa) uses checkpoints trained on BraTS2023
+    src_dataset = "brats2023" if dataset_type == "brats_africa" else dataset_type
+    teacher_save_dir = f"./teacher_results_{src_dataset}_fold_{fold}"
+    student_save_dir = f"./kd_results_{src_dataset}_fold_{fold}"
 
-    # Teacher weights path
-    if user_teacher_weights:
-        teacher_weights = user_teacher_weights
-    else:
-        teacher_weights = os.path.join(teacher_save_dir, "best_teacher.pth")
+    teacher_weights = user_teacher_weights or os.path.join(teacher_save_dir, "best_teacher.pth")
+    student_weights = user_student_weights or os.path.join(student_save_dir, "best_student.pt")
 
     return {
         "data_dir": data_dir,
         "teacher_save_dir": teacher_save_dir,
         "student_save_dir": student_save_dir,
         "teacher_weights": teacher_weights,
-        "is_kaggle": os.path.exists("/kaggle/input")
+        "student_weights": student_weights,
+        "is_kaggle": os.path.exists("/kaggle/input"),
     }
 
 

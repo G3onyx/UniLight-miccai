@@ -1,6 +1,7 @@
 import argparse
 import os
 import time
+
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -8,6 +9,7 @@ from tqdm import tqdm
 # Import existing modules
 from config import get_paths, set_seed, get_rng_state, set_rng_state, save_checkpoint
 from data.dataset import get_datasets
+from eval import evaluate_model
 from models.teacher import get_teacher_model
 from utils.loss_metrics import WeightedDiceBCELoss, calculate_dice
 
@@ -158,30 +160,16 @@ def main():
 
         # --- Validation Loop ---
         if epoch % VAL_INTERVAL == 0:
-            model.eval()
-            val_dices = []
-
-            with torch.no_grad():
-                for batch in val_loader:
-                    images, labels, _, _ = batch
-                    images, labels = images.to(device), labels.to(device)
-
-                    outputs = model(images)
-                    preds = (torch.sigmoid(outputs) > 0.5).float()
-
-                    val_dices.append(calculate_dice(preds, labels))
-
-            mean_val_dice = np.mean(val_dices)
-            val_dices_arr = np.array(val_dices)
+            metrics, _ = evaluate_model(model, val_loader, device, roi_size=ROI_SIZE, compute_hd95=False)
+            mean_val_dice = metrics["avg_dice"]
 
             # Performance Logging by Channel
-            wt_dice = val_dices_arr[:, 0].mean()
-            tc_dice = val_dices_arr[:, 1].mean()
-            et_dice = val_dices_arr[:, 2].mean()
-
             print(f"\nEvaluation for Epoch {epoch}:")
             print(f"  Average Train Loss: {epoch_loss:.4f}")
-            print(f"  Average Val Dice : {mean_val_dice:.4f} (WT={wt_dice:.3f}, TC={tc_dice:.3f}, ET={et_dice:.3f})")
+            print(
+                f"  Average Val Dice : {mean_val_dice:.4f} "
+                f"(WT={metrics['wt_dice']:.3f}, TC={metrics['tc_dice']:.3f}, ET={metrics['et_dice']:.3f})"
+            )
 
             # Update Best Model
             if mean_val_dice > best_dice:
