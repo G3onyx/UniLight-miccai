@@ -1,7 +1,6 @@
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import numpy as np
 from scipy.ndimage import binary_erosion, distance_transform_edt
 
 
@@ -64,7 +63,8 @@ class BoundaryLoss(nn.Module):
         maxv = np.max(np.abs(sdf)) if np.max(np.abs(sdf)) > 0 else 1.0
         return sdf / (maxv + 1e-8)
 
-    def forward(self, logits, targets, precomputed_sdfs=None):
+    @staticmethod
+    def forward(logits, targets, precomputed_sdfs=None):
         probs = torch.sigmoid(logits)
 
         if precomputed_sdfs is not None:
@@ -133,8 +133,8 @@ def calculate_dice(preds, targets):
         pred_ch = preds[:, i]
         target_ch = targets[:, i]
         intersection = float((pred_ch * target_ch).sum().detach().cpu())
-        pred_sum    = float(pred_ch.sum().detach().cpu())
-        target_sum  = float(target_ch.sum().detach().cpu())
+        pred_sum = float(pred_ch.sum().detach().cpu())
+        target_sum = float(target_ch.sum().detach().cpu())
         union = pred_sum + target_sum
         if union == 0.0:
             dice = 1.0 if intersection == 0.0 else 0.0
@@ -143,11 +143,13 @@ def calculate_dice(preds, targets):
         scores.append(float(dice))
     return scores
 
+
 def _surface(mask_bool):
     if mask_bool.sum() == 0:
         return np.zeros_like(mask_bool, dtype=bool)
     eroded = binary_erosion(mask_bool, iterations=1, border_value=0)
     return mask_bool ^ eroded
+
 
 def _surface_distances(surface_a, surface_b, spacing=(1.0, 1.0, 1.0)):
     if surface_b.sum() == 0:
@@ -158,6 +160,7 @@ def _surface_distances(surface_a, surface_b, spacing=(1.0, 1.0, 1.0)):
         return np.array([], dtype=np.float32)
     return dt[tuple(coords.T)].astype(np.float32)
 
+
 def hd95_binary(pred_bin, gt_bin, spacing=(1.0, 1.0, 1.0)):
     pred_bin = pred_bin.astype(bool)
     gt_bin = gt_bin.astype(bool)
@@ -165,7 +168,7 @@ def hd95_binary(pred_bin, gt_bin, spacing=(1.0, 1.0, 1.0)):
         return 0.0
     if pred_bin.sum() == 0 or gt_bin.sum() == 0:
         return float('inf')
-    s_p = _surface(pred_bin);
+    s_p = _surface(pred_bin)
     s_g = _surface(gt_bin)
     d_pg = _surface_distances(s_p, s_g, spacing)
     d_gp = _surface_distances(s_g, s_p, spacing)

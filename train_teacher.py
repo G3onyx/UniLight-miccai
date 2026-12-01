@@ -1,4 +1,3 @@
-import argparse
 import os
 import time
 
@@ -7,68 +6,40 @@ import torch
 from tqdm import tqdm
 
 # Import existing modules
-from config import get_paths, set_seed, get_rng_state, set_rng_state, save_checkpoint
+from config import get_paths, set_seed, get_rng_state, set_rng_state, save_checkpoint, build_base_parser, TRAINING_BATCH_SIZE, \
+    LEARNING_RATE, WEIGHT_DECAY, SEED, KaggleTimeoutGuard
 from data.dataset import get_datasets
 from eval import evaluate_model
 from models.teacher import get_teacher_model
 from utils.loss_metrics import WeightedDiceBCELoss, calculate_dice
 
-# ============================================================
-# 1. Configuration
-# ============================================================
-parser = argparse.ArgumentParser(description="Teacher Training")
-parser.add_argument("--dataset", type=str, default="brats2023", choices=["brats2023", "msd"])
-parser.add_argument("--data_dir", type=str, default=None, help="Override dataset directory")
-parser.add_argument("--epochs", type=int, default=100)
-parser.add_argument("--fold", type=int, default=4)
-args = parser.parse_args()
-
-DATASET_TYPE = args.dataset  # Choose "brats2023" or "msd"
-CURRENT_FOLD = args.fold
-NUM_FOLDS = 5
-SEED = 42
-
-# Hyperparameters
-TOTAL_EPOCHS = args.epochs
-BATCH_SIZE = 2
-LR = 1e-4
-ROI_SIZE = (128, 128, 128)
 VAL_INTERVAL = 1
-
-# Get paths dynamically
-paths = get_paths(DATASET_TYPE, CURRENT_FOLD, args.data_dir)
-DATA_DIR = paths["data_dir"]
-SAVE_DIR = paths["teacher_save_dir"]
-os.makedirs(SAVE_DIR, exist_ok=True)
-
-BEST_PATH = os.path.join(SAVE_DIR, "best_teacher.pth")
-LAST_PATH = os.path.join(SAVE_DIR, "last_teacher.pth")
-IS_KAGGLE = paths["is_kaggle"]
-
-print(f"Environment: {'Kaggle' if IS_KAGGLE else 'Local'}")
-print(f"Dataset: {DATASET_TYPE} | Fold: {CURRENT_FOLD} | Data Dir: {DATA_DIR}")
-
-# ============================================================
-# 2. Setup
-# ============================================================
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-set_seed(SEED)
 
 
 def main():
+    # --- 0. Setup ---
+    args = build_base_parser("Teacher Training").parse_args()
+    paths = get_paths(args.dataset, args.fold, data_dir=args.data_dir)
+    os.makedirs(paths["teacher_save_dir"], exist_ok=True)
+
+    BEST_PATH = os.path.join(paths["teacher_save_dir"], "best_teacher.pth")
+    LAST_PATH = os.path.join(paths["teacher_save_dir"], "last_teacher.pth")
+
+    print(f"Environment: {'Kaggle' if paths['is_kaggle'] else 'Local'}")
+    print(f"Dataset: {args.dataset} | Fold: {args.fold} | Data Dir: {paths['data_dir']}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    set_seed()
+
     # --- 1. Data Loading ---
     # sdf_dir is set to None because the Teacher model does not require Boundary Loss/SDFs
     train_ds, val_ds = get_datasets(
-        data_dir=DATA_DIR,
-        fold=CURRENT_FOLD,
-        num_folds=NUM_FOLDS,
-        seed=SEED,
-        sdf_dir=None,
-        roi_size=ROI_SIZE
+        data_dir=paths["data_dir"],
+        fold=args.fold
     )
 
     train_loader = torch.utils.data.DataLoader(
-        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2, pin_memory=True
+        train_ds, batch_size=TRAINING_BATCH_SIZE, shuffle=True, num_workers=2, pin_memory=True
     )
     val_loader = torch.utils.data.DataLoader(
         val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True
@@ -83,10 +54,10 @@ def main():
     print(f"Teacher Initialized. Total Params: {params / 1e6:.2f} M")
 
     # --- 3. Optimizer & Loss ---
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-5)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
 
     # Standard cosine annealing scheduler for segmentation tasks
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=TOTAL_EPOCHS)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     # Teacher uses standard Supervised Loss (Dice + BCE)
     loss_function = WeightedDiceBCELoss(weights=[1.0, 1.0, 3.0])
@@ -112,20 +83,16 @@ def main():
         start_epoch = ckpt['epoch'] + 1
         best_dice = ckpt.get('best_dice', 0.0)
 
-    # Session timeout setup
-    safety_timeout = False
-    epoch_durations = []
-    max_session_seconds = max(0.0, float(os.environ.get("KAGGLE_MAX_QUOTA_HOURS", 11.5)) * 3600 - 300)
-    session_start_time = float(os.environ.get("KAGGLE_SESSION_START", time.time()))
-
-    for epoch in range(start_epoch, TOTAL_EPOCHS + 1):
-        epoch_start_time = time.time()
+    # Training Loop
+    timeout_guard = KaggleTimeoutGuard(enabled=paths["is_kaggle"])
+    for epoch in range(start_epoch, args.epochs + 1):
+        epoch_start = time.time()
 
         model.train()
         epoch_loss = 0.0
         train_dices = []
 
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{TOTAL_EPOCHS}")
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs}")
 
         for batch in pbar:
             # Dataset returns: [image, label, sdf, case_name]
@@ -152,7 +119,7 @@ def main():
                 preds = (torch.sigmoid(outputs) > 0.5).float()
                 train_dices.append(calculate_dice(preds, labels))
 
-            pbar.set_postfix({'Loss': f"{loss.item():.4f}", 'Dice': f"{np.mean(train_dices[-1]):.3f}"})
+            pbar.set_postfix({'Loss': f"{loss.item():.4f}", 'Dice': f"{float(np.mean(train_dices[-1])):.3f}"})
 
         # Update learning rate
         scheduler.step()
@@ -160,7 +127,7 @@ def main():
 
         # --- Validation Loop ---
         if epoch % VAL_INTERVAL == 0:
-            metrics, _ = evaluate_model(model, val_loader, device, roi_size=ROI_SIZE, compute_hd95=False)
+            metrics, _ = evaluate_model(model, val_loader, device, compute_hd95=False)
             mean_val_dice = metrics["avg_dice"]
 
             # Performance Logging by Channel
@@ -194,24 +161,10 @@ def main():
         }, LAST_PATH)
 
         # Safety timeout check
-        if IS_KAGGLE:
-            epoch_durations.append(time.time() - epoch_start_time)
-            avg_epoch_time = sum(epoch_durations) / len(epoch_durations)
-            est_next_epoch = max(avg_epoch_time, max(epoch_durations)) * 1.15
-            elapsed_session = time.time() - session_start_time
-            remaining_session = max_session_seconds - elapsed_session
+        if timeout_guard.should_stop(epoch, args.epochs, epoch_start):
+            break
 
-            if epoch < TOTAL_EPOCHS and remaining_session < est_next_epoch:
-                safety_timeout = True
-                print(
-                    f"\n[Safety timeout] Stopping after Epoch {epoch}/{TOTAL_EPOCHS}. "
-                    f"Elapsed: {elapsed_session / 3600:.2f}h | "
-                    f"Remaining buffer: {remaining_session / 60:.1f}m | "
-                    f"Est. next epoch: {est_next_epoch / 60:.1f}m"
-                )
-                break
-
-    if not safety_timeout:
+    if not timeout_guard.bailed:
         print(f"\nTeacher Training Completed! Highest Val Dice achieved: {best_dice:.4f}")
 
 
